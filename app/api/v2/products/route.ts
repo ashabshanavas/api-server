@@ -20,15 +20,16 @@ async function loadProductsFromSupabase() {
   isLoading = true
 
   try {
-    const allRows = []
+    const allRows: any[] = []
     let from = 0
     const batchSize = 1000
 
     while (true) {
       const { data: rows, error } = await supabase
         .from('products')
-        .select()
-        .not("offer_price", "is", null)
+        .select('*')
+        .eq('active', true)          // every active product, priced or not
+        .order('id', { ascending: true })  // stable pagination
         .range(from, from + batchSize - 1)
 
       if (error) throw error
@@ -39,7 +40,9 @@ async function loadProductsFromSupabase() {
       if (rows.length < batchSize) break
     }
 
-    const freshProducts = allRows.map(row => ({
+    // Rebuild fully so removed/deactivated/edited products are reflected
+    productsCache = allRows.map(row => ({
+      id: row.id,
       product_name: row.product_name,
       brand: row.brand,
       offer_price: row.offer_price,
@@ -52,37 +55,17 @@ async function loadProductsFromSupabase() {
       unit: row.unit,
       specs: row.specs,
       expiry_date: row.expiry_date,
-      image_path: row.image_path
+      image_path: row.image_path,
+      active: row.active
     }))
 
-    const existingKeys = new Set(
-      (productsCache ?? []).map(p => p?.image_path ?? JSON.stringify(p))
-    )
-    console.log(freshProducts)
-    let addedCount = 0
-    for (const product of freshProducts) {
-      const key = product?.image_path ?? JSON.stringify(product)
-      if (!existingKeys.has(key)) {
-        productsCache = productsCache ?? []
-        productsCache.push(product)
-        existingKeys.add(key)
-        addedCount++
-      }
-    }
-
-    if (addedCount > 0) {
-      console.log(`➕ Added ${addedCount} new product(s) to cache (total: ${productsCache!.length})`)
-    } else {
-      console.log(`✅ Cache up to date — no new products (total: ${productsCache!.length})`)
-    }
-
+    console.log(`✅ Cache loaded: ${productsCache.length} active products`)
     cacheReady = true
     cacheTimestamp = Date.now()
   } finally {
     isLoading = false
   }
 }
-
 function isExpired(product: any): boolean {
   if (!product.expiry_date) return true
   const expiryDate = new Date(product.expiry_date)
