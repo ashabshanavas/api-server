@@ -12,7 +12,7 @@ const supabase = createClient(
 async function getCurrentProductPrice(productType: string, category: string): Promise<number | null> {
   try {
     // Fetch products from API with product_type filter
-    const apiUrl = `https://bigdealz.org/api/v1/products/?limit=1000000000000&valid=true&product_type=${encodeURIComponent(productType.toLowerCase())}`;
+    const apiUrl = `https://bigdealz.org/api/v2/products/?limit=1000000000000&valid=true&product_type=${encodeURIComponent(productType.toLowerCase())}`;
     
     const response = await fetch(apiUrl, {
       method: 'GET',
