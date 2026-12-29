@@ -1,9 +1,20 @@
 import { NextRequest, NextResponse } from "next/server"
 import { createClient } from '@supabase/supabase-js'
 
-const supabaseUrl = 'https://api.bigdealz.org'
+const supabaseUrl = process.env.SUPABASE_URL || 'https://api.bigdealz.org'
 const supabaseKey = 'sb_secret_N7UND0UgjKTVK-Uodkm0Hg_xSvEMPvz'
 const supabase = createClient(supabaseUrl, supabaseKey)
+
+// Same logic as the products route:
+// - no expiry_date => expired
+// - valid through the end of the expiry day
+// (uses UTC so a date-only value like "2026-12-13" behaves the same on any server timezone)
+function isExpired(item: { expiry_date?: string | null }): boolean {
+  if (!item.expiry_date) return true
+  const expiryDate = new Date(item.expiry_date)
+  expiryDate.setUTCHours(23, 59, 59, 999)
+  return expiryDate < new Date()
+}
 
 interface Flyer {
   id: string
@@ -73,16 +84,16 @@ async function fetchFlyersFromSupabase(filters: {
       total_pages,
       birthtime
     `)
-  
+
   // Apply filters
   if (filters.shop) {
     query = query.ilike('shop_name', `%${filters.shop}%`)
   }
-  
+
   if (filters.search) {
     query = query.or(`shop_name.ilike.%${filters.search}%,offer_name.ilike.%${filters.search}%`)
   }
-  
+
   // Apply sorting
   let sortColumn = 'expiry_date'
   if (filters.sortBy === 'shop') {
@@ -92,35 +103,33 @@ async function fetchFlyersFromSupabase(filters: {
   } else if (filters.sortBy === 'date') {
     sortColumn = 'expiry_date'
   }
-  
-  query = query.order(sortColumn, { 
+
+  query = query.order(sortColumn, {
     ascending: filters.sortOrder === 'asc',
     nullsFirst: false
   })
-  
+
   const { data: flyersData, error: flyersError } = await query
-  
+
   if (flyersError) {
     console.error('Error fetching flyers from Supabase:', flyersError)
     return []
   }
-  
+
   if (!flyersData || flyersData.length === 0) {
     return []
   }
-  
-  // Calculate is_active and filter if needed
-  const now = new Date()
+
+  // Calculate is_active using the shared expiry logic
   let filteredFlyers = flyersData.map((flyer: any) => {
-    const isActive = flyer.expiry_date ? new Date(flyer.expiry_date) > now : true
-    return { ...flyer, is_active: isActive }
+    return { ...flyer, is_active: !isExpired(flyer) }
   })
-  
+
   // Apply isActive filter if specified
   if (filters.isActive !== undefined) {
     filteredFlyers = filteredFlyers.filter((f: any) => f.is_active === filters.isActive)
   }
-  
+
   // Fetch pages for each flyer
   const flyerIds = filteredFlyers.map((f: any) => f.id)
   const { data: pagesData, error: pagesError } = await supabase
@@ -128,10 +137,10 @@ async function fetchFlyersFromSupabase(filters: {
     .select('flyer_id, page_url, page_number')
     .in('flyer_id', flyerIds)
     .order('page_number', { ascending: true })
-  
+
   // Group pages by flyer_id
   const pagesByFlyerId = new Map<string, Array<{ page_url: string; page_number: number }>>()
-  
+
   if (pagesError) {
     // If table doesn't exist or error, construct pages from thumbnail URL
     console.warn('⚠️  flyer_pages table not found or error:', pagesError.message)
@@ -148,13 +157,13 @@ async function fetchFlyersFromSupabase(filters: {
       })
     })
   }
-  
+
   // Transform to match existing response format
   return filteredFlyers.map((flyer: any) => {
     // Get pages from database if available
     let pages: string[] = []
     const dbPages = pagesByFlyerId.get(flyer.id)
-    
+
     if (dbPages && dbPages.length > 0) {
       // Use pages from database
       pages = dbPages
@@ -166,12 +175,12 @@ async function fetchFlyersFromSupabase(filters: {
       // We need to generate: page_1, page_2, ..., page_N
       const thumbnailUrl = flyer.thumbnail_url
       const urlMatch = thumbnailUrl.match(/(.*\/)(\d{4}-\d{2}-\d{2})_page_(\d+)\.(jpg|jpeg|webp|png)/i)
-      
+
       if (urlMatch) {
         const baseUrl = urlMatch[1]
         const date = urlMatch[2]
         const extension = urlMatch[4]
-        
+
         // Generate all page URLs
         for (let i = 1; i <= flyer.total_pages; i++) {
           pages.push(`${baseUrl}${date}_page_${i}.${extension}`)
@@ -193,7 +202,7 @@ async function fetchFlyersFromSupabase(filters: {
         }
       }
     }
-    
+
     return {
       id: `${flyer.shop_name}-${flyer.offer_name}`,
       shopName: flyer.shop_name,
@@ -216,45 +225,39 @@ async function getFilterStats(): Promise<{
   const { data, error } = await supabase
     .from('flyers')
     .select('shop_name, expiry_date')
-  
+
   if (error) {
     console.error('Error fetching filter stats:', error)
     return { shops: [], activeCount: 0, expiredCount: 0 }
   }
-  
-  const now = new Date()
-  const shops = [...new Set((data || []).map(f => f.shop_name))]
-  const activeCount = (data || []).filter(f => {
-    if (!f.expiry_date) return true
-    return new Date(f.expiry_date) > now
-  }).length
-  const expiredCount = (data || []).filter(f => {
-    if (!f.expiry_date) return false
-    return new Date(f.expiry_date) <= now
-  }).length
-  
+
+  const rows = data || []
+  const shops = [...new Set(rows.map(f => f.shop_name))]
+  const expiredCount = rows.filter(f => isExpired(f)).length
+  const activeCount = rows.length - expiredCount
+
   return { shops, activeCount, expiredCount }
 }
 
 export async function GET(request: NextRequest) {
   try {
     const { searchParams } = new URL(request.url)
-    
+
     // Pagination parameters
     const page = parseInt(searchParams.get("page") || "1")
     const limit = parseInt(searchParams.get("limit") || "20")
     const offset = (page - 1) * limit
-    
+
     // Filter parameters
     const shop = searchParams.get("shop")
     const isActiveParam = searchParams.get("isActive")
     const isActive = isActiveParam !== null ? isActiveParam : "true"
     const search = searchParams.get("search")
-    
+
     // Sort parameters
     const sortBy = searchParams.get("sortBy") || "date" // date, shop, name
     const sortOrder = searchParams.get("sortOrder") || "desc" // asc, desc
-    
+
     console.log("🔍 Fetching flyers from Supabase with filters:", {
       page,
       limit,
@@ -273,15 +276,15 @@ export async function GET(request: NextRequest) {
       sortBy,
       sortOrder
     })
-    
+
     // Apply pagination
     const total = allFlyers.length
     const totalPages = Math.ceil(total / limit)
     const paginatedFlyers = allFlyers.slice(offset, offset + limit)
-    
+
     // Get filter metadata
     const filterStats = await getFilterStats()
-    
+
     const response: FlyersResponse = {
       success: true,
       data: {
@@ -301,7 +304,7 @@ export async function GET(request: NextRequest) {
         }
       }
     }
-    
+
     return NextResponse.json(response, {
       headers: {
         "Cache-Control": "public, max-age=300",
@@ -310,15 +313,15 @@ export async function GET(request: NextRequest) {
         "Access-Control-Allow-Headers": "Content-Type, Authorization"
       }
     })
-    
+
   } catch (error) {
     console.error("❌ Error in flyers API:", error)
-    
+
     return NextResponse.json({
       success: false,
       error: "Failed to fetch flyers",
       message: error instanceof Error ? error.message : "Unknown error"
-    }, { 
+    }, {
       status: 500,
       headers: {
         "Access-Control-Allow-Origin": "*",
